@@ -367,7 +367,11 @@ def telegram_commands():
     """Long-poll Telegram; no public inbound port or webhook is required."""
     offset = None
     while True:
-        result = telegram_request("getUpdates", {"offset": offset, "timeout": 20, "allowed_updates": ["message"]}, timeout=30)
+        payload = {"timeout": 20, "allowed_updates": ["message"]}
+        # Telegram accepts an absent offset on the initial poll; sending null is invalid.
+        if offset is not None:
+            payload["offset"] = offset
+        result = telegram_request("getUpdates", payload, timeout=30)
         if not result or not result.get("ok"):
             time.sleep(5)
             continue
