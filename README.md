@@ -61,7 +61,7 @@ The configured `TELEGRAM_CHAT_ID` is an allow-list: the bot ignores commands fro
 
 ## Speed samples
 
-`/status` includes the most recent download-speed sample. The default measures a 5 MB download from Cloudflare once an hour, which uses roughly 120 MB per day. Change `SPEED_TEST_INTERVAL_SECONDS` or `SPEED_TEST_BYTES` in `.env`, or set the interval to `0` to turn it off. This is a single-download sample, useful for tracking connection trends rather than replacing a full upload/download benchmark.
+`/status` includes the most recent Pi-side throughput sample. It uses four parallel 10 MB streams for both download and upload, plus latency and jitter, every six hours by default (about 320 MB/day). `/speed` runs a test on demand. Change `SPEED_TEST_INTERVAL_SECONDS`, `SPEED_TEST_BYTES`, or `SPEED_PARALLEL_STREAMS` in `.env`, or set the interval to `0` to turn scheduled tests off. This is closer to a consumer speed test, although results can still differ by device and chosen test server.
 
 ## 24/7 operation
 
