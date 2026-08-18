@@ -25,18 +25,35 @@ DEVICE_INTERVAL = max(60, int(os.getenv("DEVICE_SCAN_INTERVAL_SECONDS", "300")))
 SPEED_INTERVAL = max(0, int(os.getenv("SPEED_TEST_INTERVAL_SECONDS", "3600")))
 SPEED_BYTES = min(max(1_000_000, int(os.getenv("SPEED_TEST_BYTES", "5000000"))), 25_000_000)
 SPEED_URL = os.getenv("SPEED_TEST_URL", "https://speed.cloudflare.com/__down")
+DAILY_REPORT_HOUR = min(max(0, int(os.getenv("DAILY_REPORT_HOUR", "9"))), 23)
+SERVICE_TARGETS = os.getenv("SERVICE_TARGETS", "").strip()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 DB_PATH = "/data/guardian.db"
-state = {"last_check": None, "checks": [], "security": [], "history": deque(maxlen=100), "devices": [], "speed": None, "alerted": {}}
+state = {"last_check": None, "checks": [], "security": [], "history": deque(maxlen=100), "devices": [], "speed": None, "wifi": None, "services": [], "alerted": {}}
 
 
 def database():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL)")
-    conn.execute("CREATE TABLE IF NOT EXISTS devices (mac TEXT PRIMARY KEY, ip TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS devices (mac TEXT PRIMARY KEY, ip TEXT, name TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL)")
     conn.execute("CREATE TABLE IF NOT EXISTS speed_samples (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, mbps REAL NOT NULL, bytes INTEGER NOT NULL, duration_ms INTEGER NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
+    if "name" not in columns:
+        conn.execute("ALTER TABLE devices ADD COLUMN name TEXT")
     return conn
+
+
+def setting(key, default=""):
+    with database() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(key, value):
+    with database() as conn:
+        conn.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
 
 def record_event(level, kind, title, detail):
@@ -161,6 +178,43 @@ def security_checks():
     return findings
 
 
+def wifi_status():
+    interfaces = [line.split()[-1] for line in run(["iw", "dev"], timeout=5).splitlines() if line.strip().startswith("Interface ")]
+    if not interfaces:
+        return {"ok": None, "detail": "No Wi-Fi interface detected (the Pi may be using Ethernet)."}
+    details = []
+    connected = True
+    for interface in interfaces:
+        link = run(["iw", "dev", interface, "link"], timeout=5)
+        if "Not connected" in link:
+            connected = False
+            details.append(f"{interface}: not connected")
+        else:
+            signal = re.search(r"signal:\s*(-?\d+\s*dBm)", link)
+            ssid = re.search(r"SSID:\s*(.+)", link)
+            description = f"{interface}: " + (ssid.group(1) if ssid else "connected")
+            if signal:
+                description += f" ({signal.group(1)})"
+            details.append(description)
+    return {"ok": connected, "detail": "; ".join(details)}
+
+
+def service_checks():
+    results = []
+    for target in filter(None, (item.strip() for item in SERVICE_TARGETS.split(","))):
+        parts = [part.strip() for part in target.split("|")]
+        if len(parts) != 3:
+            results.append({"name": target, "ok": False, "detail": "invalid SERVICE_TARGETS entry"})
+            continue
+        name, host, port = parts
+        try:
+            with socket.create_connection((host, int(port)), timeout=5):
+                results.append({"name": name, "ok": True, "detail": f"{host}:{port} reachable"})
+        except (OSError, ValueError) as exc:
+            results.append({"name": name, "ok": False, "detail": f"{host}:{port} unavailable ({exc})"})
+    return results
+
+
 def send_alert(failures):
     if not (WEBHOOK_URL or (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)) or not failures:
         return
@@ -199,14 +253,14 @@ def telegram_request(method, payload=None, timeout=12):
         return None
 
 
-def send_telegram(text):
-    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
+def send_telegram(text, force=False):
+    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID and (force or setting("quiet", "off") != "on"):
         telegram_request("sendMessage", {"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=8)
 
 
-def notify(text, data=None):
+def notify(text, data=None, critical=True):
     send_webhook(text, data)
-    send_telegram(text)
+    send_telegram(text, force=critical)
 
 
 def status_message():
@@ -218,6 +272,8 @@ def status_message():
     message = f"Network healthy ✓\nLast check: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(state['last_check']))}\nDevices known: {len(state['devices'])}"
     if state["speed"]:
         message += f"\nDownload sample: {state['speed']['mbps']} Mbps"
+    if state["wifi"]:
+        message += f"\nWi-Fi: {state['wifi']['detail']}"
     return message
 
 
@@ -225,7 +281,7 @@ def devices_message():
     devices = state["devices"][:20]
     if not devices:
         return "No devices observed yet. The passive inventory will populate from the Pi's ARP table."
-    return "Known network devices:\n" + "\n".join(f"• {d['ip']} — {d['mac']}" for d in devices)
+    return "Known network devices:\n" + "\n".join(f"• {d['name'] + ' — ' if d.get('name') else ''}{d['ip']} — {d['mac']}" for d in devices)
 
 
 def incidents_message():
@@ -233,6 +289,28 @@ def incidents_message():
     if not events:
         return "No incidents have been recorded."
     return "Recent incidents:\n" + "\n".join(f"• {time.strftime('%m-%d %H:%M', time.localtime(e['at']))} — {e['title']}" for e in events)
+
+
+def security_message():
+    findings = state["security"]
+    if not findings:
+        return "Security review: no findings."
+    return "Security review:\n" + "\n".join(f"• [{f['level'].upper()}] {f['title']} — {f['detail']}" for f in findings)
+
+
+def services_message():
+    if not SERVICE_TARGETS:
+        return "No services configured. Add SERVICE_TARGETS in .env, e.g. Home Assistant|192.168.1.20|8123"
+    results = state["services"]
+    return "Service checks:\n" + "\n".join(f"• {r['name']}: {'healthy' if r['ok'] else 'FAILED'} — {r['detail']}" for r in results)
+
+
+def maybe_send_daily_report():
+    now = time.localtime()
+    date = time.strftime("%Y-%m-%d", now)
+    if now.tm_hour == DAILY_REPORT_HOUR and setting("daily", "on") == "on" and setting("last_daily") != date:
+        set_setting("last_daily", date)
+        send_telegram("Daily Pi Network Guardian report:\n" + status_message())
 
 
 def telegram_commands():
@@ -249,15 +327,55 @@ def telegram_commands():
             chat_id = str(message.get("chat", {}).get("id", ""))
             if not TELEGRAM_CHAT_ID or chat_id != TELEGRAM_CHAT_ID:
                 continue
-            command = message.get("text", "").strip().split("@", 1)[0].lower()
+            text = message.get("text", "").strip()
+            command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
             if command == "/status":
-                send_telegram(status_message())
+                send_telegram(status_message(), force=True)
             elif command == "/devices":
-                send_telegram(devices_message())
+                send_telegram(devices_message(), force=True)
             elif command in ("/incidents", "/timeline"):
-                send_telegram(incidents_message())
+                send_telegram(incidents_message(), force=True)
+            elif command == "/security":
+                send_telegram(security_message(), force=True)
+            elif command == "/wifi":
+                state["wifi"] = wifi_status()
+                send_telegram("Wi-Fi: " + state["wifi"]["detail"], force=True)
+            elif command == "/services":
+                state["services"] = service_checks()
+                send_telegram(services_message(), force=True)
+            elif command == "/speed":
+                send_telegram("Running a download-speed sample…", force=True)
+                measure_download_speed()
+                send_telegram(f"Download sample: {state['speed']['mbps']} Mbps" if state["speed"] else "Speed sample failed.", force=True)
+            elif command == "/quiet":
+                choice = text.split(maxsplit=1)[1].lower() if len(text.split(maxsplit=1)) > 1 else ""
+                if choice in ("on", "off"):
+                    set_setting("quiet", choice)
+                    send_telegram(f"Quiet mode is {choice}. Critical outage alerts still arrive.", force=True)
+                else:
+                    send_telegram("Use /quiet on or /quiet off.", force=True)
+            elif command == "/daily":
+                choice = text.split(maxsplit=1)[1].lower() if len(text.split(maxsplit=1)) > 1 else ""
+                if choice in ("on", "off"):
+                    set_setting("daily", choice)
+                    send_telegram(f"Daily reports are {choice} (scheduled for {DAILY_REPORT_HOUR:02d}:00).", force=True)
+                else:
+                    send_telegram("Use /daily on or /daily off.", force=True)
+            elif command == "/device":
+                parts = text.split(maxsplit=2)
+                if len(parts) == 3:
+                    with database() as conn:
+                        changed = conn.execute("UPDATE devices SET name = ? WHERE mac = ?", (parts[2], parts[1].lower())).rowcount
+                    discover_devices()
+                    send_telegram("Device name saved." if changed else "That MAC address is not in the observed-device list.", force=True)
+                else:
+                    send_telegram("Use /device AA:BB:CC:DD:EE:FF Friendly name", force=True)
+            elif command == "/block":
+                send_telegram("Router blocking is not enabled. It needs your router model and a dedicated, least-privilege router integration.", force=True)
+            elif command == "/reboot":
+                send_telegram("Remote reboot is disabled until explicitly configured; it requires privileged host access.", force=True)
             elif command in ("/help", "/start"):
-                send_telegram("Pi Network Guardian commands:\n/status — connectivity health\n/devices — observed LAN devices\n/incidents — recent outage and security events")
+                send_telegram("Pi Network Guardian commands:\n/status — connectivity health\n/speed — fresh download sample\n/wifi — Wi-Fi connection details\n/security — SSH and exposed-service review\n/services — configured service checks\n/devices — observed LAN devices\n/device MAC Name — name a device\n/incidents — recent events\n/daily on|off — scheduled status report\n/quiet on|off — pause noncritical notices\n/block, /reboot — show safety requirements", force=True)
 
 
 def discover_devices():
@@ -280,13 +398,13 @@ def discover_devices():
                     new.append(device)
             else:
                 conn.execute("UPDATE devices SET ip = ?, last_seen = ? WHERE mac = ?", (device["ip"], now, device["mac"]))
-        rows = conn.execute("SELECT mac, ip, first_seen, last_seen FROM devices ORDER BY last_seen DESC").fetchall()
-    state["devices"] = [{"mac": r[0], "ip": r[1], "first_seen": r[2], "last_seen": r[3]} for r in rows]
+        rows = conn.execute("SELECT mac, ip, name, first_seen, last_seen FROM devices ORDER BY last_seen DESC").fetchall()
+    state["devices"] = [{"mac": r[0], "ip": r[1], "name": r[2], "first_seen": r[3], "last_seen": r[4]} for r in rows]
     for device in new:
         title = "New device observed on your network"
         detail = f'{device["ip"]} ({device["mac"]}) via {device["interface"]}'
         record_event("medium", "new_device", title, detail)
-        notify(f"Pi Network Guardian: {title} — {detail}", device)
+        notify(f"Pi Network Guardian: {title} — {detail}", device, critical=False)
 
 
 def perform_check():
@@ -300,6 +418,8 @@ def perform_check():
     checks.append(probe("Internet HTTP", internet_http))
     state["checks"] = checks
     state["security"] = security_checks()
+    state["wifi"] = wifi_status()
+    state["services"] = service_checks()
     state["last_check"] = int(time.time())
     healthy = all(c["ok"] for c in checks)
     previously_healthy = state["history"][-1]["healthy"] if state["history"] else None
@@ -326,6 +446,7 @@ async def monitor():
         if SPEED_INTERVAL and time.time() >= next_speed_test:
             next_speed_test = time.time() + SPEED_INTERVAL
             asyncio.create_task(asyncio.to_thread(measure_download_speed))
+        await asyncio.to_thread(maybe_send_daily_report)
         await asyncio.sleep(INTERVAL)
 
 

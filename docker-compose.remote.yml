@@ -20,6 +20,8 @@ services:
       SPEED_TEST_INTERVAL_SECONDS: ${SPEED_TEST_INTERVAL_SECONDS:-3600}
       SPEED_TEST_BYTES: ${SPEED_TEST_BYTES:-5000000}
       SPEED_TEST_URL: ${SPEED_TEST_URL:-https://speed.cloudflare.com/__down}
+      DAILY_REPORT_HOUR: ${DAILY_REPORT_HOUR:-9}
+      SERVICE_TARGETS: ${SERVICE_TARGETS:-}
     volumes:
       - /proc:/host/proc:ro
       - /etc/ssh:/host/etc/ssh:ro

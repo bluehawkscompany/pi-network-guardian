@@ -47,8 +47,17 @@ The dashboard sends its status only to its configured webhook. No telemetry is c
 - `/devices` — recently observed local-network devices
 - `/incidents` or `/timeline` — latest outages, recoveries, and new-device alerts
 - `/help` — command list
+- `/speed` — request a fresh download-speed sample
+- `/wifi` — Wi-Fi link state and signal when the Pi uses Wi-Fi
+- `/security` — SSH and exposed-service review
+- `/services` — configured local service checks
+- `/device MAC Friendly name` — assign a name to an observed device
+- `/daily on` or `/daily off` — enable or disable the daily report
+- `/quiet on` or `/quiet off` — pause noncritical Telegram notifications
 
 The configured `TELEGRAM_CHAT_ID` is an allow-list: the bot ignores commands from all other chats. It uses outbound long polling, so you do not need to make the Pi publicly reachable.
+
+`/block` and `/reboot` intentionally do not take action yet. Router blocking needs a router-specific, least-privilege integration, and rebooting needs privileged host access. Both require an explicit configuration decision.
 
 ## Speed samples
 
