@@ -1,0 +1,8 @@
+[Unit]
+Description=Fetch and apply Pi Network Guardian container updates
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/home/vamsi1603/pi-network-guardian/deploy-update.sh

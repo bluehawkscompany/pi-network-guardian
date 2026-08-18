@@ -1,0 +1,29 @@
+# Production deployment: pulls a pre-built image from GitHub Container Registry.
+# Set IMAGE=ghcr.io/YOUR_GITHUB_ACCOUNT/pi-network-guardian:latest in .env.
+services:
+  guardian:
+    image: ${IMAGE:?Set IMAGE in .env to your GHCR image}
+    pull_policy: always
+    container_name: pi-network-guardian
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    environment:
+      CHECK_INTERVAL_SECONDS: ${CHECK_INTERVAL_SECONDS:-60}
+      ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-900}
+      WEBHOOK_URL: ${WEBHOOK_URL:-}
+      CHECK_URL: ${CHECK_URL:-https://connectivitycheck.gstatic.com/generate_204}
+      DNS_HOST: ${DNS_HOST:-example.com}
+      DEVICE_SCAN_INTERVAL_SECONDS: ${DEVICE_SCAN_INTERVAL_SECONDS:-300}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      SPEED_TEST_INTERVAL_SECONDS: ${SPEED_TEST_INTERVAL_SECONDS:-3600}
+      SPEED_TEST_BYTES: ${SPEED_TEST_BYTES:-5000000}
+      SPEED_TEST_URL: ${SPEED_TEST_URL:-https://speed.cloudflare.com/__down}
+    volumes:
+      - /proc:/host/proc:ro
+      - /etc/ssh:/host/etc/ssh:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - guardian-data:/data
+volumes:
+  guardian-data:
